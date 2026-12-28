@@ -3,7 +3,6 @@ package com.mahmoodos.cast
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.media.AudioAttributes
@@ -13,13 +12,13 @@ import android.media.AudioRecord
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
-import android.media.MediaMuxer
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import java.io.File
+import java.io.FileOutputStream
 import java.net.NetworkInterface
 import java.nio.ByteBuffer
 import java.util.Collections
@@ -62,11 +61,8 @@ class CaptureService : Service() {
     private var audioEncoder: MediaCodec? = null
     private var audioRecord: AudioRecord? = null
 
-    private var muxer: MediaMuxer? = null
-    private var videoTrackIndex = -1
-    private var audioTrackIndex = -1
-    @Volatile private var muxerStarted = false
-    private val muxerLock = Object()
+    private var tsOutputStream: FileOutputStream? = null
+    private var tsMuxer: TsMuxer? = null
 
     private var videoThread: Thread? = null
     private var audioDrainThread: Thread? = null
@@ -109,7 +105,8 @@ class CaptureService : Service() {
         tsFile = File(cacheDir, "live.ts")
         if (tsFile.exists()) tsFile.delete()
 
-        muxer = MediaMuxer(tsFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_2_TS)
+        tsOutputStream = FileOutputStream(tsFile)
+        tsMuxer = TsMuxer(tsOutputStream!!)
 
         running = true
         setupVideo()
@@ -148,15 +145,15 @@ class CaptureService : Service() {
         try { audioEncoder?.stop() } catch (_: Exception) {}
         try { audioEncoder?.release() } catch (_: Exception) {}
         try { virtualDisplay?.release() } catch (_: Exception) {}
-        try { if (muxerStarted) muxer?.stop() } catch (_: Exception) {}
-        try { muxer?.release() } catch (_: Exception) {}
+        try { tsOutputStream?.flush() } catch (_: Exception) {}
+        try { tsOutputStream?.close() } catch (_: Exception) {}
         try { mediaProjection?.stop() } catch (_: Exception) {}
         streamServer?.stop()
         super.onDestroy()
     }
 
     // ---------------------------------------------------------------------
-    // Video: VirtualDisplay -> encoder input Surface -> H.264 -> muxer
+    // Video: VirtualDisplay -> encoder input Surface -> H.264 -> TsMuxer
     // ---------------------------------------------------------------------
     private fun setupVideo() {
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, WIDTH, HEIGHT)
@@ -180,23 +177,29 @@ class CaptureService : Service() {
 
         videoThread = Thread {
             val bufferInfo = MediaCodec.BufferInfo()
+            var spsPps: ByteArray? = null
             while (running) {
                 try {
                     val outIndex = encoder.dequeueOutputBuffer(bufferInfo, 10_000)
                     when {
                         outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            synchronized(muxerLock) {
-                                videoTrackIndex = muxer!!.addTrack(encoder.outputFormat)
-                                maybeStartMuxer()
-                            }
+                            // No-op: we build the MPEG-TS stream ourselves,
+                            // so we don't need MediaMuxer's addTrack() here.
                         }
                         outIndex >= 0 -> {
                             val encodedData: ByteBuffer? = encoder.getOutputBuffer(outIndex)
-                            if (encodedData != null && bufferInfo.size > 0 && muxerStarted) {
+                            if (encodedData != null && bufferInfo.size > 0) {
                                 encodedData.position(bufferInfo.offset)
                                 encodedData.limit(bufferInfo.offset + bufferInfo.size)
-                                synchronized(muxerLock) {
-                                    muxer!!.writeSampleData(videoTrackIndex, encodedData, bufferInfo)
+                                val bytes = ByteArray(bufferInfo.size)
+                                encodedData.get(bytes)
+
+                                if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                                    spsPps = bytes
+                                } else {
+                                    val isKeyFrame = bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+                                    val nal = if (isKeyFrame && spsPps != null) spsPps!! + bytes else bytes
+                                    tsMuxer?.writeVideoAccessUnit(nal, bufferInfo.presentationTimeUs, isKeyFrame)
                                 }
                             }
                             encoder.releaseOutputBuffer(outIndex, false)
@@ -211,7 +214,7 @@ class CaptureService : Service() {
     }
 
     // ---------------------------------------------------------------------
-    // Audio: AudioPlaybackCapture -> PCM -> AAC encoder -> muxer
+    // Audio: AudioPlaybackCapture -> PCM -> AAC encoder -> TsMuxer
     // ---------------------------------------------------------------------
     private fun setupAudio() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
@@ -287,19 +290,20 @@ class CaptureService : Service() {
                     val outIndex = encoder.dequeueOutputBuffer(bufferInfo, 10_000)
                     when {
                         outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            synchronized(muxerLock) {
-                                audioTrackIndex = muxer!!.addTrack(encoder.outputFormat)
-                                maybeStartMuxer()
-                            }
+                            // No-op: we already know the sample rate/channels we configured.
                         }
                         outIndex >= 0 -> {
                             val encodedData: ByteBuffer? = encoder.getOutputBuffer(outIndex)
-                            if (encodedData != null && bufferInfo.size > 0 && muxerStarted && audioTrackIndex >= 0) {
+                            if (encodedData != null && bufferInfo.size > 0 &&
+                                bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0
+                            ) {
                                 encodedData.position(bufferInfo.offset)
                                 encodedData.limit(bufferInfo.offset + bufferInfo.size)
-                                synchronized(muxerLock) {
-                                    muxer!!.writeSampleData(audioTrackIndex, encodedData, bufferInfo)
-                                }
+                                val bytes = ByteArray(bufferInfo.size)
+                                encodedData.get(bytes)
+                                tsMuxer?.writeAudioAccessUnit(
+                                    bytes, bufferInfo.presentationTimeUs, AUDIO_SAMPLE_RATE, 2
+                                )
                             }
                             encoder.releaseOutputBuffer(outIndex, false)
                         }
@@ -310,24 +314,6 @@ class CaptureService : Service() {
             }
         }
         audioDrainThread?.start()
-    }
-
-    // Starts the muxer once the video track exists. If audio setup fails
-    // for any reason we don't want a silent stream to block video forever,
-    // so we give audio a short grace period and fall back to video-only.
-    private fun maybeStartMuxer() {
-        if (muxerStarted) return
-        val audioExpected = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && audioEncoder != null
-        val ready = if (audioExpected) {
-            videoTrackIndex >= 0 && audioTrackIndex >= 0
-        } else {
-            videoTrackIndex >= 0
-        }
-        if (ready) {
-            muxer!!.start()
-            muxerStarted = true
-            Log.i("CaptureService", "Muxer started (video=$videoTrackIndex audio=$audioTrackIndex)")
-        }
     }
 
     private fun localIpAddress(): String? {
