@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.MahmoodCast" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">#0D47A1</item>
+        <item name="colorPrimaryDark">#09326F</item>
+        <item name="colorAccent">#29B6F6</item>
+    </style>
+</resources>
